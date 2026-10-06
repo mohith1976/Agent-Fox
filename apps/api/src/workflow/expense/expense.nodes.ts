@@ -273,6 +273,39 @@ export function createExpenseNodes(deps: {
 
       const missingFields: string[] = [];
 
+      // Self-transfer expansion (LLM-first): rows carrying a structurally
+      // valid transfer claim ({sourceMode, destMode} from the extractor, which
+      // alone judges transfer-vs-direct intent) are REPLACED here by their two
+      // legs (DEBIT source + CREDIT dest) BEFORE any missing check, so legs
+      // flow through the normal machinery (targeting, confirm, edits, cancel)
+      // as ordinary settled rows. Malformed claims are stripped to null and
+      // the row takes the normal direct path. Normal single rows (transfer
+      // null — paid-to/received-from included) pass through byte-identical.
+      const expanded = expandTransferRows(state.rawTransactions || []);
+      // Model-declared uncertainty outranks model-declared transfer roles: if
+      // the extractor itself flagged mode/method ambiguity, expansion is
+      // DEFERRED (ask first, expand after the answer). Expanding over an
+      // ambiguity would hide the model's own doubt behind confident legs.
+      // Same keyword test as the ambiguity→fields mapper below, by design.
+      const modelUnsureAboutModes = (
+        (state.extractionAmbiguities || []) as string[]
+      ).some((n) =>
+        /mode|pay|method|phonepe|wallet|money|bank|cash|card/i.test(n),
+      );
+      const expandedTransactions = modelUnsureAboutModes
+        ? state.rawTransactions || []
+        : expanded.rows;
+      if (expanded.expanded && !modelUnsureAboutModes) {
+        logger.log(
+          `Transfer expansion: ${state.rawTransactions.length} row(s) → ${expandedTransactions.length} leg(s)`,
+        );
+      }
+      if (expanded.expanded && modelUnsureAboutModes) {
+        logger.log(
+          'Transfer expansion deferred: extractor flagged mode ambiguity — asking first, expanding after the answer',
+        );
+      }
+
       // Per-item mode check: a batch message names many modes across lines
       // ("...phonepay\n...wallet"), so whole-message mode counting strips
       // EVERY item's mode and the merge later broadcasts one answer across
@@ -281,7 +314,7 @@ export function createExpenseNodes(deps: {
       // Otherwise (single message, count mismatch) keep the legacy
       // whole-message check.
       const messageLines = splitBatchSegments(state.message || '');
-      const txnsForCheck = state.rawTransactions || [];
+      const txnsForCheck = expandedTransactions;
       const perItemModes =
         txnsForCheck.length > 0 &&
         messageLines.length === txnsForCheck.length;
@@ -321,9 +354,14 @@ export function createExpenseNodes(deps: {
           ...ctxModes,
         ]),
       ];
-      let rawTransactions = state.rawTransactions || [];
+      let rawTransactions = expandedTransactions;
       if (perItemModes) {
         rawTransactions = txnsForCheck.map((txn, i) => {
+          // Transfer legs carry LLM-resolved roles, not guesses — the
+          // ambiguity guard must never strip them back to null.
+          if ((txn as any).transferLeg) {
+            return txn;
+          }
           if (detectMentionedModes(messageLines[i]).length > 1) {
             logger.warn(
               `Ambiguous payment mode on batch line ${i + 1} — stripping guessed mode, forcing clarification.`,
@@ -339,8 +377,12 @@ export function createExpenseNodes(deps: {
         );
         // Never wipe a mode established in the row's home (original) line or
         // by an earlier answer that filled this row — a confused reply
-        // ("cash or bank") strips only unestablished rows.
+        // ("cash or bank") strips only unestablished rows. Transfer legs are
+        // likewise role-resolved, never stripped.
         rawTransactions = rawTransactions.map((txn, i) => {
+          if ((txn as any).transferLeg) {
+            return txn;
+          }
           const p = probes[i];
           const norm = normalizeModeLabel(txn.mode);
           if (
@@ -382,6 +424,10 @@ export function createExpenseNodes(deps: {
           `Extractor reported ambiguities (${state.extractionAmbiguities.join('; ')}) — requesting clarification for: ${fields.length > 0 ? fields.join(', ') : 'amount, description, mode'}`,
         );
         return {
+          // Carry the in-effect rows (deferred expansion keeps the raw rows;
+          // otherwise requestClarification would target rows validation never
+          // saw, and legs/claims would silently vanish from state).
+          rawTransactions: expandedTransactions,
           validationStatus: 'MISSING_INFO',
           missingFields: fields.length > 0 ? [...new Set(fields)] : ['amount', 'description', 'mode'],
         };
@@ -390,7 +436,10 @@ export function createExpenseNodes(deps: {
       // Infer category if missing (basic heuristic)
       // Descriptions are normalized to CAPS here so the user confirms EXACTLY
       // what lands in the sheet (matches the book's all-caps convention).
-      const validated = (state.rawTransactions || []).map((txn) => ({
+      // NOTE: maps the EXPANDED rows (transfer legs included), never the raw
+      // extractor output — mapping state.rawTransactions here would confirm
+      // unexpanded transfer parents and silently drop the legs.
+      const validated = (rawTransactions || []).map((txn) => ({
         ...txn,
         description:
           typeof txn.description === 'string'
@@ -439,9 +488,33 @@ export function createExpenseNodes(deps: {
 
       // Contextual question: reference what the TARGET item already gave
       // (amount / description) so repeated flows don't read as the same script.
+      // Transfer fork: a mode question on a row naming 2+ methods offers both
+      // readings (transfer vs single) and records the ask so the reply parses
+      // as roles, not as a single mode that would drop the destination.
+      const targetRow: any = rows[targetIndex];
+      const targetProbe = buildRowProbes(state, rows)[targetIndex];
+      logger.log(
+        `Clarification target: field=${targetField} index=${targetIndex} ` +
+          `itemModes=${JSON.stringify((targetProbe as RowProbe | undefined)?.itemModes || [])} ` +
+          `homeModes=${JSON.stringify((targetProbe as RowProbe | undefined)?.homeModes || [])} ` +
+          `srcLine=${(targetRow as any)?.sourceLine ?? 'none'} legs=${rows.filter((r: any) => r?.transferLeg).length}/${rows.length}`,
+      );
+      const targetModes = [
+        ...new Set([
+          ...((targetProbe as RowProbe | undefined)?.itemModes || []),
+          ...((targetProbe as RowProbe | undefined)?.homeModes || []),
+        ]),
+      ];
+      const transferAsk =
+        targetField === 'mode' &&
+        !targetRow?.transferLeg &&
+        targetModes.length >= 2
+          ? { index: targetIndex, modes: targetModes }
+          : null;
       const question = buildClarificationQuestion(
         [targetField],
-        rows[targetIndex],
+        targetRow,
+        transferAsk ? { transferModes: transferAsk.modes } : undefined,
       );
 
       return {
@@ -456,6 +529,10 @@ export function createExpenseNodes(deps: {
           // drop it, or turn-3 answers re-dirty turn-2's settled slots).
           filledByAnswer:
             state.pendingClarificationContext?.filledByAnswer || {},
+          // Transfer fork marker: when the mode question offered both
+          // readings, the reply parses as source→dest roles (parse node).
+          // Cleared on use; single-mode replies ignore it.
+          transferAsk: transferAsk || null,
           // Original message: parse_clarification combines it with the reply
           // so bare answers ("100") extract in full context. Set ONCE — later
           // rounds must NOT overwrite it with the latest reply, or the
@@ -639,12 +716,80 @@ export function createExpenseNodes(deps: {
         return { ...txn, ...fill };
       });
 
+      // Transfer-group fill: a description/amount/date answer belongs to the
+      // whole logical transaction, so propagate an asked-field fill from the
+      // target leg to same-group legs that still miss it — asking per leg
+      // repeats forever (B4-shape bug with legs). Mode/direction stay per-row
+      // by design (OUT vs IN legs differ). Non-transfer rows have no group:
+      // no-op for them. Good values are never clobbered (missing-only fill),
+      // and deliberate per-item EDITS bypass this path entirely (applyEdits).
+      {
+        const groups: Record<string, number[]> = {};
+        merged.forEach((txn: any, i: number) => {
+          const g = txn?.transferGroup;
+          if (g) (groups[g] = groups[g] || []).push(i);
+        });
+        for (const idxs of Object.values(groups)) {
+          for (const k of ['description', 'amount', 'date']) {
+            if ((meaningful as Record<string, any>)[k] === undefined) continue;
+            for (const j of idxs) {
+              if (rowMissingField(merged[j], k)) {
+                merged[j] = {
+                  ...(merged[j] as any),
+                  [k]: (meaningful as Record<string, any>)[k],
+                };
+                filledByAnswer[j] =
+                  `${filledByAnswer[j] || ''} ${replyText}`.trim();
+              }
+            }
+          }
+        }
+      }
+
+      // Transfer-fork resolution (reply shapes the roles, never a single mode
+      // that would drop the destination): when the mode question offered both
+      // readings, a reply naming both modes sets source→dest in reply order
+      // directly on the target row; validation expands from there. Anything
+      // less falls through to the normal single-mode merge below.
+      let transferResolved: { source: string; dest: string } | null = null;
+      {
+        const tAsk = (state.pendingClarificationContext || {}).transferAsk as
+          | { index?: number; modes?: string[] }
+          | null;
+        if (tAsk && Array.isArray(tAsk.modes) && tAsk.modes.length >= 2) {
+          transferResolved = parseTransferReply(replyText, tAsk.modes);
+          if (
+            transferResolved &&
+            Number.isInteger(t) &&
+            (t as number) >= 0 &&
+            (t as number) < merged.length
+          ) {
+            logger.log(
+              `Transfer fork resolved by user reply (${transferResolved.source} → ${transferResolved.dest})`,
+            );
+            merged[t as number] = {
+              ...(merged[t as number] as any),
+              transferSource: transferResolved.source,
+              transferDest: transferResolved.dest,
+            };
+            filledByAnswer[t as number] =
+              `${filledByAnswer[t as number] || ''} ${replyText}`.trim();
+          } else {
+            transferResolved = null;
+          }
+        }
+      }
+
       // Ambiguity resolution: if the original message named 2+ modes and the
       // user just answered with exactly ONE mode, the ambiguity is resolved —
-      // clear it so validation stops stripping the confirmed mode.
+      // clear it so validation stops stripping the confirmed mode. A resolved
+      // transfer fork clears it too (roles now settle the row, not the
+      // mention-count guard).
       const ctx = state.pendingClarificationContext || {};
       let ambiguousModes: string[] = ctx.ambiguousModes || [];
-      if (ambiguousModes.length > 1) {
+      if (transferResolved) {
+        ambiguousModes = [];
+      } else if (ambiguousModes.length > 1) {
         const replyModes = detectMentionedModes(state.message || '');
         if (replyModes.length === 1) {
           logger.log(
@@ -679,7 +824,7 @@ export function createExpenseNodes(deps: {
           );
         return v !== undefined;
       });
-      const progressed = filledAsked.length > 0;
+      const progressed = filledAsked.length > 0 || !!transferResolved;
       const clarificationAttempts =
         (state.clarificationAttempts || 0) + (progressed ? 0 : 1);
       // Absolute backstop: total clarification rounds on this cycle, so even
@@ -704,6 +849,9 @@ export function createExpenseNodes(deps: {
           ...ctx,
           ambiguousModes,
           filledByAnswer,
+          // One-shot fork marker: consumed above (resolved or not), never
+          // carried into later turns where it would misparse fresh replies.
+          transferAsk: null,
         },
       };
     },
@@ -2181,6 +2329,53 @@ const MODE_KEYWORDS: Record<string, RegExp> = {
 };
 
 /**
+ * Transfer-confirm words: the user agreeing their money moves between modes.
+ * Meaning-based and generic — never tied to any amount, mode, or past query.
+ */
+const TRANSFER_CONFIRM_RE =
+  /\btransfer(s|red)?\b|\bmoved?\b|\bshift(s|ed|ing)?\b/i;
+
+/**
+ * Order candidate modes by first keyword appearance in a text (reply order =
+ * the user's own FROM → TO when they name both). Unknown-position modes drop.
+ */
+function modeOrderInText(text: string, modes: string[]): string[] {
+  const scored = modes.map((m) => {
+    const re = (MODE_KEYWORDS as Record<string, RegExp>)[m];
+    const hit = re ? text.match(re) : null;
+    return {
+      m,
+      idx:
+        hit && hit.index !== undefined && hit.index !== null
+          ? hit.index
+          : Infinity,
+    };
+  });
+  return scored
+    .filter((s) => s.idx !== Infinity)
+    .sort((a, b) => a.idx - b.idx)
+    .map((s) => s.m);
+}
+
+/**
+ * Parse a transfer-fork reply into source→dest roles. A reply naming both
+ * modes in order resolves roles by that order ("bank to phonepe" →
+ * BANK→PHONEPAY). Anything less (transfer words with <2 modes, single mode,
+ * junk) returns null and the normal single-mode path handles it — roles are
+ * never guessed.
+ */
+function parseTransferReply(
+  reply: string,
+  modes: string[],
+): { source: string; dest: string } | null {
+  const named = modeOrderInText(reply, modes);
+  if (named.length >= 2) {
+    return { source: named[0], dest: named[1] };
+  }
+  return null;
+}
+
+/**
  * Which distinct payment modes does the raw user message name?
  * 0 = none mentioned (extractor default applies), 1 = unambiguous,
  * 2+ = ambiguous → validate_transaction_data forces clarification.
@@ -2216,6 +2411,144 @@ function detectMentionedModes(message: string): string[] {
     return found.filter((m) => m !== 'MONEY');
   }
   return found;
+}
+
+/**
+ * Canonical mode names, tolerant of user spelling variants (phnpe/phonepe/
+ * phonepay/gpay/upi → PHONEPAY, paytm → WALLET, cash → MONEY). The extractor
+ * schema constrains output to canonical modes already; this tolerates drift.
+ * Unknown words yield null (never invented).
+ */
+const TRANSFER_MODE_ALIASES: Record<string, string> = {
+  PHONEPAY: 'PHONEPAY',
+  PHONEPE: 'PHONEPAY',
+  PHNPE: 'PHONEPAY',
+  GPAY: 'PHONEPAY',
+  GOOGLEPAY: 'PHONEPAY',
+  UPI: 'PHONEPAY',
+  WALLET: 'WALLET',
+  PAYTM: 'WALLET',
+  MONEY: 'MONEY',
+  CASH: 'MONEY',
+  BANK: 'BANK',
+};
+
+function canonicalModeName(value: unknown): string | null {
+  const norm = normalizeModeLabel(value);
+  return TRANSFER_MODE_ALIASES[norm] ?? null;
+}
+
+/**
+ * Structural check on an LLM transfer claim: both roles canonical AND
+ * distinct. Intent stays the LLM's alone — this only rejects malformed
+ * claims (same mode twice, unknown words). Reads the flat transferSource/
+ * transferDest pair (and tolerates the legacy {sourceMode, destMode} object
+ * shape). Nulls and non-objects fail.
+ */
+function validTransferRoles(
+  row: unknown,
+): { source: string; dest: string } | null {
+  const r = (row || {}) as any;
+  const rawSource = r.transferSource ?? r.transfer?.sourceMode ?? null;
+  const rawDest = r.transferDest ?? r.transfer?.destMode ?? null;
+  const source = canonicalModeName(rawSource);
+  const dest = canonicalModeName(rawDest);
+  if (!source || !dest || source === dest) {
+    return null;
+  }
+  return { source, dest };
+}
+
+/**
+ * Expand transfer-claimed rows into leg pairs (DEBIT source + CREDIT dest,
+ * same amount/date/description, movement category forced null — a transfer is
+ * relocation, not spending; the write path's terminology fallback still
+ * applies). Parent rows are REPLACED (re-validation sees legs with no claim,
+ * so expansion never doubles). Malformed claims are stripped and the row
+ * takes the normal direct path. Legs share a content-derived group id for
+ * confirm display; leg order is OUT-then-IN (debit first).
+ */
+function expandTransferRows(rows: any[]): { rows: any[]; expanded: boolean } {
+  let expanded = false;
+  const out: any[] = [];
+  logger.log(
+    `Transfer scan on ${rows.length} row(s): ${JSON.stringify(
+      rows.map((r: any, i: number) => ({
+        i,
+        tSrc: r?.transferSource ?? r?.transfer?.sourceMode ?? null,
+        tDst: r?.transferDest ?? r?.transfer?.destMode ?? null,
+        desc: typeof r?.description === 'string' ? r.description.slice(0, 40) : r?.description,
+        mode: r?.mode ?? null,
+        dir: r?.direction ?? null,
+        leg: !!r?.transferLeg,
+      })),
+    )}`,
+  );
+  rows.forEach((row, i) => {
+    // sourceLine pins every row (legs included) to its origin batch line so
+    // per-item checks survive expansion (5 lines → 8 rows breaks naive
+    // index alignment, and whole-message mode counting would then strip
+    // every settled single, e.g. a stipend line, as "ambiguous"). Stamps are
+    // written ONCE — re-validation must never renumber them to the expanded
+    // positions, or legs drift to the wrong home lines.
+    const lineOf = (r: any): number =>
+      typeof r?.sourceLine === 'number' ? r.sourceLine : i;
+    const hasClaim =
+      (row as any)?.transferSource != null ||
+      (row as any)?.transferDest != null ||
+      (row as any)?.transfer != null;
+    if (!hasClaim) {
+      out.push({ ...(row as any), sourceLine: lineOf(row) });
+      return;
+    }
+    const roles = validTransferRoles(row);
+    if (!roles || !(row.amount > 0)) {
+      logger.warn(
+        `Transfer claim rejected (structural): row ${i} source=${JSON.stringify((row as any)?.transferSource ?? (row as any)?.transfer?.sourceMode)} dest=${JSON.stringify((row as any)?.transferDest ?? (row as any)?.transfer?.destMode)} amount=${row.amount} — row takes the normal direct path`,
+      );
+      const cleaned = { ...(row as any), sourceLine: lineOf(row) };
+      delete (cleaned as any).transfer;
+      delete (cleaned as any).transferSource;
+      delete (cleaned as any).transferDest;
+      out.push(cleaned);
+      return;
+    }
+    expanded = true;
+    const base = { ...(row as any) };
+    delete (base as any).transfer;
+    delete (base as any).transferSource;
+    delete (base as any).transferDest;
+    const parentLine = lineOf(row);
+    // Group id binds roles+amount+date+origin line (stable across
+    // re-validation) plus expansion position (disambiguates two identical
+    // transfer lines in one batch).
+    const group = `transfer:${roles.source}>${roles.dest}:${base.amount}:${base.date || ''}:${parentLine}:${i}`;
+    out.push({
+      ...base,
+      mode: roles.source,
+      direction: 'DEBIT',
+      suggestedCategory: null,
+      transferLeg: true,
+      transferRole: 'OUT',
+      transferFrom: roles.source,
+      transferTo: roles.dest,
+      transferGroup: group,
+      sourceLine: parentLine,
+    });
+    out.push({
+      ...base,
+      mode: roles.dest,
+      direction: 'CREDIT',
+      suggestedCategory: null,
+      transferLeg: true,
+      transferRole: 'IN',
+      transferFrom: roles.source,
+      transferTo: roles.dest,
+      transferGroup: group,
+      sourceLine: parentLine,
+    });
+  });
+  return { rows: out, expanded };
 }
 
 /**
@@ -2280,15 +2613,27 @@ function rowMissingReasons(txn: any, probe: RowProbe): string[] {
     ((probe.homeModes.length === 1 && normMode === probe.homeModes[0]) ||
       (probe.answeredModes.length > 0 &&
         probe.answeredModes.includes(normMode)));
+  // Transfer legs carry LLM-resolved roles (verified structural): their mode
+  // is settled by construction, never re-asked.
   if (
     !txn.mode ||
-    !(established || isExplicitMode(txn.mode, probe.itemModes))
+    !(
+      established ||
+      isExplicitMode(txn.mode, probe.itemModes) ||
+      !!txn.transferLeg
+    )
   ) {
     out.push('mode');
   }
+  // Same for direction: a transfer leg's DEBIT/CREDIT comes from its role
+  // (OUT pays, IN receives) — no credit-signal hunt on the message.
   if (
     txn.direction !== 'DEBIT' &&
-    !(txn.direction === 'CREDIT' && CREDIT_SIGNALS.test(probe.signalText))
+    !(
+      (txn.direction === 'CREDIT' &&
+        CREDIT_SIGNALS.test(probe.signalText)) ||
+      (!!txn.transferLeg && txn.direction === 'CREDIT')
+    )
   ) {
     out.push('direction');
   }
@@ -2312,8 +2657,40 @@ function buildRowProbes(
   const homePerItem = rows.length > 0 && homeLines.length === rows.length;
   const homeWhole = ctxOrig ? detectMentionedModes(ctxOrig) : [];
   const filledMap: Record<number, string> = ctx.filledByAnswer || {};
-  return rows.map((_, i) => {
+  // sourceLine-aware mapping: transfer expansion changes row counts (5 lines
+  // → 8 rows), which breaks naive index alignment AND the count-equality
+  // per-item gates. Rows stamped with their origin line resolve against that
+  // line instead — a settled single (stipend line → [BANK]) stays settled
+  // instead of being re-judged against the whole multi-mode message. Rows
+  // without stamps (pre-expansion flows) take the exact legacy path below.
+  const stamped = rows.some(
+    (r: any) => typeof r?.sourceLine === 'number',
+  );
+  return rows.map((row: any, i: number) => {
     const answered = filledMap[i] || '';
+    if (stamped) {
+      const s = (row as any)?.sourceLine;
+      const line =
+        typeof s === 'number' && s >= 0 && s < messageLines.length
+          ? messageLines[s]
+          : null;
+      const home =
+        typeof s === 'number' && s >= 0 && s < homeLines.length
+          ? homeLines[s]
+          : null;
+      return {
+        itemModes: line ? detectMentionedModes(line) : wholeModes,
+        homeModes: home
+          ? detectMentionedModes(home)
+          : ctxOrig
+            ? homeWhole
+            : line
+              ? detectMentionedModes(line)
+              : wholeModes,
+        answeredModes: answered ? detectMentionedModes(answered) : [],
+        signalText: `${state.message || ''} ${ctxOrig} ${answered}`,
+      };
+    }
     return {
       itemModes: perItem ? detectMentionedModes(messageLines[i]) : wholeModes,
       homeModes: homePerItem
@@ -2841,6 +3218,7 @@ function deterministicBalanceText(
 function buildClarificationQuestion(
   missingFields: string[],
   partialTxn?: any,
+  transferOpts?: { transferModes?: string[] },
 ): string {
   const amount =
     partialTxn?.amount > 0 ? `₹${partialTxn.amount}` : null;
@@ -2863,6 +3241,20 @@ function buildClarificationQuestion(
     // wording for credits (with amount when known); pay wording otherwise.
     const credit =
       String(partialTxn?.direction || '').toUpperCase() === 'CREDIT';
+    // Transfer fork: the line names 2+ methods and no transfer was resolved —
+    // offer BOTH readings explicitly instead of forcing a single-mode answer
+    // that silently drops the destination. Reply shape is instructed without
+    // modeling any order ("from X to Y" in the user's own words).
+    const tModes = (transferOpts?.transferModes || []).filter(Boolean);
+    if (tModes.length >= 2) {
+      const amount = partialTxn?.amount > 0 ? `₹${partialTxn.amount}` : '';
+      const desc = partialTxn?.description ? ` (${partialTxn.description})` : '';
+      return (
+        `You mentioned both ${tModes.join(' and ')} — is ${amount}${desc} moving ` +
+        `between your own modes (a self-transfer), or a single payment? ` +
+        `If it's a transfer, reply with both modes in FROM → TO order.`
+      );
+    }
     if (credit) {
       const what = desc ? `(${desc})` : 'it';
       const howMuch = amount ? `${amount} ` : '';
@@ -2937,12 +3329,18 @@ function formatTransactionBatch(transactions: any[]): string {
 
   let formatted = `I'll log ${transactions.length} transaction(s):\n\n`;
   transactions.forEach((txn, idx) => {
-    // Direction is always shown — the user confirms money-out vs money-in
-    // explicitly, never blind. Category is always shown too — it decides
+    // Direction is always shown - the user confirms money-out vs money-in
+    // explicitly, never blind. Category is always shown too - it decides
     // the row's color, and a wrong guess (SIVA → yellow PAY_HOME_CASH) must
     // be visible and editable BEFORE it hits the sheet.
     const cat = effectiveCategory(txn) || 'UNCATEGORIZED';
-    formatted += `${idx + 1}. ${txn.description} - ₹${txn.amount} (${txn.mode}, ${txn.direction || 'DEBIT'}) [${cat}]\n`;
+    // Transfer legs travel as a labeled pair so one confirm visibly moves
+    // money out of one mode and into the other — never two mystery rows.
+    const leg =
+      txn.transferLeg && txn.transferFrom && txn.transferTo
+        ? ` ↔ Transfer ${txn.transferFrom} → ${txn.transferTo}`
+        : '';
+    formatted += `${idx + 1}. ${txn.description} - ₹${txn.amount} (${txn.mode}, ${txn.direction || 'DEBIT'}) [${cat}]${leg}\n`;
   });
 
   return formatted;

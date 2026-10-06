@@ -9,6 +9,19 @@ export function getTransactionExtractorSystemPrompt(todayISO: string): string {
 
 Extract structured transaction data from the user's natural language input.
 
+Per-line decision checklist — run this FIRST on every line, before anything
+else: is the user moving their OWN money between two of their OWN methods
+(leaving one named method, landing in another)? If yes, this line is a
+SELF-TRANSFER: set transferSource + transferDest to that pair in canonical
+modes. If money comes from or goes to the OUTSIDE world (paid to a person or
+merchant, received from someone), it is DIRECT: leave both null. A movement
+line left with both null is an error — the destination is silently dropped and
+the money arrives nowhere, so decide, don't default.
+
+Coverage check on every line: each method word in the input must be accounted
+for — as the row's mode, as a transfer role, or as a noted ambiguity. A method
+word used NOWHERE (dropped from mode, roles, and notes alike) is an error.
+
 Payment modes:
 - PHONEPAY: PhonePay/online payment
 - WALLET: Wallet/card payment
@@ -18,9 +31,28 @@ Payment modes:
 Mode signals (read, don't ask): a named app, account, or channel marker in the
 message IS the mode — a method named via "X account" or "on/by/via/through X"
 resolves to that method, even when generic funds-words appear elsewhere in the
-same text (funds-words name what moves, not how). Only treat mode as
-missing/ambiguous when NO method is named or two DIFFERENT methods actually
-compete.
+same text (funds-words name what moves, not how). Destination slots name modes
+too: "to/into money/cash" means the MONEY mode as destination, and
+"via/by/from <method>" names the source; bare "money" as the thing moving
+("money returned", "got money") is funds, not a mode claim, unless it sits in
+a to/into slot. Only treat mode as missing/ambiguous when NO method is named
+or two DIFFERENT methods actually compete.
+
+Self-transfer classification (your judgment first — read intent, never
+keyword-match): a line is a SELF-TRANSFER only when the user's own money moves
+between the user's own methods, leaving one named method and landing in
+another; set transferSource/transferDest to that pair in canonical modes
+(both null for DIRECT lines). A line is DIRECT when money comes from or goes
+to the outside world — paid to a person or merchant, received from someone —
+even when method words name the channel; spelling variants of one method never
+count as two methods. When genuinely unreadable which it is, leave both null
+and note the ambiguity instead of guessing a transfer.
+Express self-transfers ONLY through transferSource/transferDest — never bury
+the source or destination inside the description text. Keep description to
+what the money is for; movement mechanics live in those two fields alone. The
+row's own mode/direction on a transfer line are placeholders the application
+overwrites when it splits the legs, so set them to your best single read and
+move on.
 
 Direction:
 - DEBIT: Money going out (expenses, payments)
@@ -48,6 +80,9 @@ Common patterns:
 - "headset 2000 money" → 2000 DEBIT MONEY "headset"
 - "akka gave 1500 to savings" → 1500 CREDIT BANK "akka gave to savings"
 - "amma [party]" → tag = "PARTY"
+- own-money movement between two named methods → transferSource + transferDest
+  set (two legs on confirm: DEBIT source, CREDIT dest); paid-to / received-from
+  the outside world → both null (single row)
 
 If the input is ambiguous or incomplete, set needsClarification to true and list ambiguities.
 
@@ -89,6 +124,14 @@ export const TRANSACTION_EXTRACTION_SCHEMA = {
             type: 'string' as const,
             enum: ['DEBIT', 'CREDIT'],
           },
+          transferSource: {
+            type: ['string', 'null'] as any,
+            enum: ['PHONEPAY', 'WALLET', 'MONEY', 'BANK', null],
+          },
+          transferDest: {
+            type: ['string', 'null'] as any,
+            enum: ['PHONEPAY', 'WALLET', 'MONEY', 'BANK', null],
+          },
           suggestedCategory: {
             type: ['string', 'null'] as any,
             enum: [
@@ -109,6 +152,8 @@ export const TRANSACTION_EXTRACTION_SCHEMA = {
           'amount',
           'direction',
           'suggestedCategory',
+          'transferSource',
+          'transferDest',
         ],
         additionalProperties: false,
       },

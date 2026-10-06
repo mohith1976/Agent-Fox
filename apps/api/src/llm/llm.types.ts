@@ -42,6 +42,14 @@ export interface ExtractedTransaction {
   amount: number;
   direction: TransactionDirection;
   suggestedCategory: ColourCategory;
+  /**
+   * Self-transfer roles resolved by the extractor (LLM-first judgment):
+   * set ONLY when the user's own money moves between the user's own modes.
+   * Normal paid-to/received-from rows carry nulls — even with mode words
+   * present. Code verifies (canonical, distinct) before expanding.
+   */
+  transferSource: string | null;
+  transferDest: string | null;
 }
 
 export interface TransactionExtractionResult {
