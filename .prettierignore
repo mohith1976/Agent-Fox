@@ -1,6 +1,0 @@
-node_modules/
-dist/
-.agents/
-.windsurf/
-.claude/
-apps/api/src/generated/
