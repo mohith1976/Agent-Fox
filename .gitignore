@@ -1,14 +1,75 @@
+# Dependencies
 node_modules/
-dist/
-coverage/
+.pnpm-store/
+
+# Environment variables
 .env
 .env.*
 !.env.example
+
+# Build output
+dist/
+build/
+coverage/
+
+# Vite
+apps/web/dist/
+
+# NestJS
+apps/api/dist/
+
+# Logs
 *.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+
+# OS
 .DS_Store
 Thumbs.db
 
-# Personal finance data never goes in git
+# Temporary files
+*.tmp
+*.temp
+
+# Test artifacts
+test-results/
+
+# Local development data
+.local/
+/generated/prisma
+# Generated Prisma client
+apps/api/src/generated/prisma
+
+# Generated documentation and temporary files
+docs/*.md
+!docs/README_CURRENT_STATUS.md
+Knowledge/
+COMMIT_MESSAGE.txt
 *.xlsx
-*.csv
-*.db
+budgetfile/*.xlsx
+
+# Test and audit files
+TEST_*.md
+AUDIT_*.md
+SPECIFICATION_*.md
+PHASE_*.md
+*_REPORT.md
+*_SUMMARY.md
+*_CHECKLIST.md
+*_READY.md
+*_COMPLETE.md
+*_FINDINGS.md
+QUICK_*.md
+WHERE_*.md
+ANALYSIS_*.md
+FIXES_*.md
+SERVERS_*.md
+system_flow.mmd
+AGENT_PROJECT_CONTEXT.md
